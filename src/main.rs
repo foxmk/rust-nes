@@ -5,19 +5,14 @@ use std::fmt;
 use std::fs::File;
 use std::io::BufReader;
 use std::time;
-
+use std::borrow::Borrow;
 use image;
-use image::ImageBuffer;
 use minifb;
-use std::thread::current;
 
 const WIDTH: usize = 640;
 const HEIGHT: usize = 480;
 
-const BLACK: u32 = 0x0;
 const BLUE: u32 = 0xFF000088;
-const WHITE: u32 = 0x00FFFFFF;
-const TRANSPARENT: u32 = 0xFF000000;
 
 #[derive(Debug)]
 enum NesEmuError {
@@ -74,50 +69,69 @@ fn draw_sprite(buffer: &mut [u32], sprite: &[u32; 64], x: usize, y: usize, pixel
     }
 }
 
-fn draw_string(buffer: &mut [u32], pixel_size: usize, x: usize, y: usize, s: &str, sprites: &HashMap<char, [u32; 64]>) {
+fn draw_string(buffer: &mut [u32], pixel_size: usize, x: usize, y: usize, s: &str, glyphs: &Glyphs) {
     for (i, c) in s.chars().enumerate() {
-        draw_sprite(buffer, sprites.get(&(c as char)).unwrap(), x + i * 8, y, pixel_size);
+        draw_sprite(buffer, &glyphs.get(c as char), x + i * 8, y, pixel_size);
+    }
+}
+
+struct Glyphs {
+    glyphs: HashMap<char, [u32; 64]>,
+}
+
+impl Glyphs {
+    pub fn new() -> Self {
+        let file = File::open("font.png").unwrap();
+        let buf_reader = BufReader::new(file);
+        let font_image = image::load(buf_reader, image::ImageFormat::PNG).unwrap();
+
+        let mut sprites: HashMap<char, [u32; 64]> = HashMap::new();
+
+        let img = font_image.to_rgba();
+        for c in 0..=0xFF as u8 {
+            let sprite_x = (c % 16) as u32;
+            let sprite_y = (c / 16) as u32;
+            let sprite_start_x = sprite_x * 8 + sprite_x * 2 + 1; // Fringe
+            let sprite_start_y = sprite_y * 8 + sprite_y * 2 + 1;
+
+            let mut buf = [0; 64];
+            for y in 0..8 {
+                for x in 0..8 {
+                    let img_x = sprite_start_x + x;
+                    let img_y = sprite_start_y + y;
+                    let px = img.get_pixel(img_x, img_y).0;
+
+                    if px[0] == 0x00 {
+                        buf[x as usize + 8 * y as usize] = 0x00_00_00_00
+                    } else {
+                        buf[x as usize + 8 * y as usize] = 0xFF_FF_FF_FF
+                    }
+                }
+            }
+
+            sprites.insert(c as char, buf);
+        }
+
+        Self {
+            glyphs: sprites,
+        }
+    }
+
+    pub fn get(&self, c: char) -> [u32; 64] {
+        *self.glyphs.get(&c).unwrap()
     }
 }
 
 fn main() -> Result<(), NesEmuError> {
-    let file = File::open("font.png")?;
-    let mut buf_reader = BufReader::new(file);
-    let font_image = image::load(buf_reader, image::ImageFormat::PNG)?;
-
-    let mut sprites: HashMap<char, [u32; 64]> = HashMap::new();
-
-    let img = font_image.to_rgba();
-    for c in 0..=0xFF as u8 {
-        let sprite_x = (c % 16) as u32;
-        let sprite_y = (c / 16) as u32;
-        let sprite_start_x = sprite_x * 8 + sprite_x * 2 + 1; // Fringe
-        let sprite_start_y = sprite_y * 8 + sprite_y * 2 + 1;
-
-        let mut buf = [0; 64];
-        for y in 0..8 {
-            for x in 0..8 {
-                let img_x = sprite_start_x + x;
-                let img_y = sprite_start_y + y;
-                let px = img.get_pixel(img_x, img_y).0;
-
-                if px[0] == 0x00 {
-                    buf[x as usize + 8 * y as usize] = 0x00_00_00_00
-                } else {
-                    buf[x as usize + 8 * y as usize] = 0xFF_FF_FF_FF
-                }
-            }
-        }
-
-        sprites.insert(c as char, buf);
-    }
-
+    let glyphs = Glyphs::new();
     let mut window = minifb::Window::new("NES emulator", WIDTH, HEIGHT, minifb::WindowOptions::default())?;
 
     let mut buf: Vec<u32> = Vec::with_capacity(WIDTH * HEIGHT);
     buf.resize(WIDTH * HEIGHT, BLUE);
 
     let mut running = true;
+    let mut fps: f32 = 0.0;
+    let mut show_dbg = false;
 
     while running {
         let now = time::Instant::now();
@@ -126,12 +140,18 @@ fn main() -> Result<(), NesEmuError> {
             running = false;
         }
 
-        draw_string(&mut buf, 2, 8, 8, "Hello, world", &sprites);
+        if window.is_key_pressed(minifb::Key::F10, minifb::KeyRepeat::No) {
+            show_dbg = !show_dbg;
+        }
+
+        if show_dbg {
+            draw_string(&mut buf, 1, 8, 8, format!("FPS: {}", fps).as_str(), &glyphs);
+        }
+
         window.update_with_buffer(&buf)?;
 
         let elapsed = time::Instant::now().duration_since(now);
-
-        let fps = 1000000.0 / elapsed.as_micros() as f32;
+        fps = 1000000.0 / elapsed.as_micros() as f32;
 
         window.set_title(format!("NES emulator. FPS: {}", fps).as_str())
     }
