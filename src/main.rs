@@ -46,19 +46,23 @@ impl From<minifb::Error> for NesEmuError {
     }
 }
 
+fn draw_pixel(buffer: &mut [u32], color: u32, x: usize, y: usize, pixel_size: usize) {
+    for px in 0..pixel_size {
+        for py in 0..pixel_size {
+            let screen_x = x * pixel_size + px;
+            let screen_y = y * pixel_size + py;
+
+            buffer[screen_x + WIDTH * screen_y] = color;
+        }
+    }
+}
+
 fn draw_sprite(buffer: &mut [u32], sprite: &[u32; 64], x: usize, y: usize, pixel_size: usize) {
     for (i, p) in sprite.iter().enumerate() {
         let sprite_x = i % 8;
         let sprite_y = i / 8;
 
-        for px in 0..pixel_size {
-            for py in 0..pixel_size {
-                let screen_x = (x + sprite_x) * pixel_size + px;
-                let screen_y = (y + sprite_y) * pixel_size + py;
-
-                buffer[screen_x + WIDTH * screen_y] = p.clone();
-            }
-        }
+        draw_pixel(buffer, *p, (x + sprite_x), (y + sprite_y), pixel_size);
     }
 }
 
