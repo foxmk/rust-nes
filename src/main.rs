@@ -12,42 +12,46 @@ use lazy_static::lazy_static;
 
 const WIDTH: usize = 640;
 const HEIGHT: usize = 480;
-
+const PIXEL_SIZE: usize = 1;
 const BLUE: u32 = 0xFF000088;
+
+fn read_font_file() -> HashMap<char, [u32; 64]> {
+    let decoder = png::Decoder::new(File::open("font.png").expect("Font file not found"));
+    let (info, mut reader) = decoder.read_info().expect("Unable to read font file");
+    let mut pixels = vec![0; info.buffer_size()];
+    reader.next_frame(&mut pixels).expect("Unable to read font file");
+
+    let mut sprites: HashMap<char, [u32; 64]> = HashMap::new();
+
+    for c in 0..=0xFF as u8 {
+        let sprite_x = (c % 16) as u32;
+        let sprite_y = (c / 16) as u32;
+        let sprite_start_x = sprite_x * 8 + sprite_x * 2 + 1; // Fringe
+        let sprite_start_y = sprite_y * 8 + sprite_y * 2 + 1;
+
+        let mut buf = [0; 64];
+        for y in 0..8 {
+            for x in 0..8 {
+                let img_x = sprite_start_x + x;
+                let img_y = sprite_start_y + y;
+
+                let r = pixels[((img_x + img_y * info.width) as usize) * 3 + 0];
+                let g = pixels[((img_x + img_y * info.width) as usize) * 3 + 1];
+                let b = pixels[((img_x + img_y * info.width) as usize) * 3 + 2];
+
+                buf[x as usize + 8 * y as usize] = unsafe { std::mem::transmute::<[u8; 4], u32>([0x00, r, g, b]) }.to_be();
+            }
+        }
+
+        sprites.insert(c as char, buf);
+    }
+
+    sprites
+}
 
 lazy_static! {
     static ref GLYPHS: HashMap<char, [u32; 64]> = {
-        let decoder = png::Decoder::new(File::open("font.png").unwrap());
-        let (info, mut reader) = decoder.read_info().unwrap();
-        let mut pixels = vec![0; info.buffer_size()];
-        reader.next_frame(&mut pixels).unwrap();
-
-        let mut sprites: HashMap<char, [u32; 64]> = HashMap::new();
-
-        for c in 0..=0xFF as u8 {
-            let sprite_x = (c % 16) as u32;
-            let sprite_y = (c / 16) as u32;
-            let sprite_start_x = sprite_x * 8 + sprite_x * 2 + 1; // Fringe
-            let sprite_start_y = sprite_y * 8 + sprite_y * 2 + 1;
-
-            let mut buf = [0; 64];
-            for y in 0..8 {
-                for x in 0..8 {
-                    let img_x = sprite_start_x + x;
-                    let img_y = sprite_start_y + y;
-
-                    let r = pixels[((img_x + img_y * info.width) as usize) * 3 + 0];
-                    let g = pixels[((img_x + img_y * info.width) as usize) * 3 + 1];
-                    let b = pixels[((img_x + img_y * info.width) as usize) * 3 + 2];
-
-                    buf[x as usize + 8 * y as usize] = unsafe { std::mem::transmute::<[u8; 4], u32>([0x00, r, g, b]) }.to_be();
-                }
-            }
-
-            sprites.insert(c as char, buf);
-        }
-
-        sprites
+        read_font_file()
     };
 }
 
@@ -84,29 +88,29 @@ impl From<minifb::Error> for NesEmuError {
     }
 }
 
-fn draw_pixel(buffer: &mut [u32], color: u32, x: usize, y: usize, pixel_size: usize) {
-    for px in 0..pixel_size {
-        for py in 0..pixel_size {
-            let screen_x = x * pixel_size + px;
-            let screen_y = y * pixel_size + py;
+fn draw_pixel(buffer: &mut [u32], color: u32, x: usize, y: usize) {
+    for px in 0..PIXEL_SIZE {
+        for py in 0..PIXEL_SIZE {
+            let screen_x = x * PIXEL_SIZE + px;
+            let screen_y = y * PIXEL_SIZE + py;
 
             buffer[screen_x + WIDTH * screen_y] = color;
         }
     }
 }
 
-fn draw_sprite(buffer: &mut [u32], sprite: &[u32; 64], x: usize, y: usize, pixel_size: usize) {
+fn draw_sprite(buffer: &mut [u32], sprite: &[u32; 64], x: usize, y: usize) {
     for (i, p) in sprite.iter().enumerate() {
         let sprite_x = i % 8;
         let sprite_y = i / 8;
 
-        draw_pixel(buffer, *p, x + sprite_x, y + sprite_y, pixel_size);
+        draw_pixel(buffer, *p, x + sprite_x, y + sprite_y);
     }
 }
 
-fn draw_string(buffer: &mut [u32], pixel_size: usize, x: usize, y: usize, s: &str) {
+fn draw_string(buffer: &mut [u32], x: usize, y: usize, s: &str) {
     for (i, c) in s.chars().enumerate() {
-        draw_sprite(buffer, GLYPHS.get(&(c as char)).unwrap(), x + i * 8, y, pixel_size);
+        draw_sprite(buffer, GLYPHS.get(&(c as char)).unwrap(), x + i * 8, y);
     }
 }
 
@@ -132,10 +136,10 @@ fn main() -> Result<(), NesEmuError> {
             show_dbg = !show_dbg;
         }
 
-        draw_string(&mut buf, 1, 16, 16, "Hello, world!");
+        draw_string(&mut buf, 16, 16, "Hello, world!");
 
         if show_dbg {
-            draw_string(&mut buf, 1, 8, 8, format!("FPS: {}", fps).as_str());
+            draw_string(&mut buf, 8, 8, format!("FPS: {}", fps).as_str());
         }
 
         window.update_with_buffer(&buf)?;
