@@ -3,11 +3,10 @@ use std::convert::From;
 use std::error;
 use std::fmt;
 use std::fs::File;
-use std::io::BufReader;
 use std::time;
-use std::borrow::Borrow;
-use image;
+
 use minifb;
+use png;
 
 const WIDTH: usize = 640;
 const HEIGHT: usize = 480;
@@ -21,7 +20,7 @@ enum NesEmuError {
 }
 
 impl fmt::Display for NesEmuError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
+    fn fmt(&self, _: &mut fmt::Formatter) -> Result<(), fmt::Error> {
         unimplemented!()
     }
 }
@@ -37,12 +36,6 @@ impl error::Error for NesEmuError {
 
 impl From<std::io::Error> for NesEmuError {
     fn from(inner: std::io::Error) -> Self {
-        NesEmuError::SpriteLoadingError(inner.to_string())
-    }
-}
-
-impl From<image::ImageError> for NesEmuError {
-    fn from(inner: image::ImageError) -> Self {
         NesEmuError::SpriteLoadingError(inner.to_string())
     }
 }
@@ -81,13 +74,13 @@ struct Glyphs {
 
 impl Glyphs {
     pub fn new() -> Self {
-        let file = File::open("font.png").unwrap();
-        let buf_reader = BufReader::new(file);
-        let font_image = image::load(buf_reader, image::ImageFormat::PNG).unwrap();
+        let decoder = png::Decoder::new(File::open("font.png").unwrap());
+        let (info, mut reader) = decoder.read_info().unwrap();
+        let mut pixels = vec![0; info.buffer_size()];
+        reader.next_frame(&mut pixels).unwrap();
 
         let mut sprites: HashMap<char, [u32; 64]> = HashMap::new();
 
-        let img = font_image.to_rgba();
         for c in 0..=0xFF as u8 {
             let sprite_x = (c % 16) as u32;
             let sprite_y = (c / 16) as u32;
@@ -99,13 +92,12 @@ impl Glyphs {
                 for x in 0..8 {
                     let img_x = sprite_start_x + x;
                     let img_y = sprite_start_y + y;
-                    let px = img.get_pixel(img_x, img_y).0;
 
-                    if px[0] == 0x00 {
-                        buf[x as usize + 8 * y as usize] = 0x00_00_00_00
-                    } else {
-                        buf[x as usize + 8 * y as usize] = 0xFF_FF_FF_FF
-                    }
+                    let r = pixels[((img_x + img_y * info.width) as usize) * 3 + 0];
+                    let g = pixels[((img_x + img_y * info.width) as usize) * 3 + 1];
+                    let b = pixels[((img_x + img_y * info.width) as usize) * 3 + 2];
+
+                    buf[x as usize + 8 * y as usize] = unsafe { std::mem::transmute::<[u8; 4], u32>([0x00, r, g, b]) }.to_be();
                 }
             }
 
@@ -143,6 +135,8 @@ fn main() -> Result<(), NesEmuError> {
         if window.is_key_pressed(minifb::Key::F10, minifb::KeyRepeat::No) {
             show_dbg = !show_dbg;
         }
+
+        draw_string(&mut buf, 1, 16, 16, "Hello, world!", &glyphs);
 
         if show_dbg {
             draw_string(&mut buf, 1, 8, 8, format!("FPS: {}", fps).as_str(), &glyphs);
