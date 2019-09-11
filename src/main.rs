@@ -9,10 +9,10 @@ use minifb;
 use png;
 
 use lazy_static::lazy_static;
+use std::ops::Range;
 
-const WIDTH: usize = 640;
-const HEIGHT: usize = 480;
-const PIXEL_SIZE: usize = 1;
+const WIDTH: usize = 8 + 256 + 8 + 200;
+const HEIGHT: usize = 8 + 240 + 8;
 const BLUE: u32 = 0xFF000088;
 
 fn read_font_file() -> HashMap<char, [u32; 64]> {
@@ -89,12 +89,21 @@ impl From<minifb::Error> for NesEmuError {
 }
 
 fn draw_pixel(buffer: &mut [u32], color: u32, x: usize, y: usize) {
-    for px in 0..PIXEL_SIZE {
-        for py in 0..PIXEL_SIZE {
-            let screen_x = x * PIXEL_SIZE + px;
-            let screen_y = y * PIXEL_SIZE + py;
+    let pixel_size = 1;
+    for px in 0..pixel_size {
+        for py in 0..pixel_size {
+            let screen_x = x * pixel_size + px;
+            let screen_y = y * pixel_size + py;
 
             buffer[screen_x + WIDTH * screen_y] = color;
+        }
+    }
+}
+
+fn draw_rect(buffer: &mut [u32], w: usize, h: usize, color: u32, x: usize, y: usize) {
+    for i in 0..w {
+        for j in 0..h {
+            draw_pixel(buffer, color, x + i, y + j);
         }
     }
 }
@@ -116,10 +125,12 @@ fn draw_string(buffer: &mut [u32], x: usize, y: usize, s: &str) {
 
 
 fn main() -> Result<(), NesEmuError> {
-    let mut window = minifb::Window::new("NES emulator", WIDTH, HEIGHT, minifb::WindowOptions::default())?;
+    let mut window = minifb::Window::new("NES emulator", WIDTH, HEIGHT, minifb::WindowOptions {
+        resize: false,
+        ..minifb::WindowOptions::default()
+    })?;
 
-    let mut buf: Vec<u32> = Vec::with_capacity(WIDTH * HEIGHT);
-    buf.resize(WIDTH * HEIGHT, BLUE);
+    let mut buf: [u32; WIDTH * HEIGHT] = [BLUE; WIDTH * HEIGHT];
 
     let mut running = true;
     let mut fps: f32 = 0.0;
@@ -136,7 +147,9 @@ fn main() -> Result<(), NesEmuError> {
             show_dbg = !show_dbg;
         }
 
-        draw_string(&mut buf, 16, 16, "Hello, world!");
+        draw_rect(&mut buf, 256, 240, 0x00000000, 8, 8);
+
+        draw_string(&mut buf, 8 + 8 + 256, 8, "Hello, world!");
 
         if show_dbg {
             draw_string(&mut buf, 8, 8, format!("FPS: {}", fps).as_str());
