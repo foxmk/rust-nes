@@ -9,7 +9,8 @@ use minifb;
 use png;
 
 use lazy_static::lazy_static;
-use std::ops::Range;
+
+mod cpu;
 
 const WIDTH: usize = 8 + 256 + 8 + 200;
 const HEIGHT: usize = 8 + 240 + 8;
@@ -123,7 +124,6 @@ fn draw_string(buffer: &mut [u32], x: usize, y: usize, s: &str) {
     }
 }
 
-
 fn main() -> Result<(), NesEmuError> {
     let mut window = minifb::Window::new("NES emulator", WIDTH, HEIGHT, minifb::WindowOptions {
         resize: false,
@@ -146,6 +146,7 @@ fn main() -> Result<(), NesEmuError> {
         if window.is_key_pressed(minifb::Key::F10, minifb::KeyRepeat::No) {
             show_dbg = !show_dbg;
         }
+
 
         draw_rect(&mut buf, 256, 240, 0x00000000, 8, 8);
 
