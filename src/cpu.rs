@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use lazy_static::lazy_static;
-use std::hint::unreachable_unchecked;
 
 fn fill_opcodes() -> HashMap<u8, (Op, AddrMode, u8)> {
     let mut opcodes: HashMap<u8, (Op, AddrMode, u8)> = HashMap::new();
@@ -270,20 +269,15 @@ lazy_static! {
     };
 }
 
-struct RAM {
-    ram: [u8; RAM::SIZE]
+#[derive(Eq, PartialEq, Copy, Clone, Debug)]
+enum BusError {
+    AddressReadOnly,
+    AddressUnavailable,
 }
 
-impl RAM {
-    const SIZE: usize = std::u16::MAX as usize + 1;
-
-    fn read(&self, addr: u16) -> u8 {
-        self.ram[addr as usize]
-    }
-
-    fn write(&mut self, addr: u16, byte: u8) {
-        self.ram[addr as usize] = byte;
-    }
+trait Addressable {
+    fn read(&self, addr: u16) -> Result<u8, BusError>;
+    fn write(&mut self, addr: u16, byte: u8) -> Result<(), BusError>;
 }
 
 #[derive(Eq, PartialEq, Copy, Clone, Debug)]
@@ -387,6 +381,32 @@ impl std::convert::From<Flags> for u8 {
     }
 }
 
+
+impl std::convert::From<u8> for Flags {
+    fn from(bits: u8) -> Self {
+        Flags {
+            n: bits & 0b10000000 == 0b10000000,
+            v: bits & 0b01000000 == 0b01000000,
+            d: bits & 0b00001000 == 0b00001000,
+            i: bits & 0b00000100 == 0b00000100,
+            z: bits & 0b00000010 == 0b00000010,
+            c: bits & 0b00000001 == 0b00000001,
+        }
+    }
+}
+
+#[derive(Eq, PartialEq, Copy, Clone, Debug)]
+enum CpuError {
+    AddressingNotSupported,
+    BusError(BusError),
+}
+
+impl std::convert::From<BusError> for CpuError {
+    fn from(err: BusError) -> Self {
+        CpuError::BusError(err)
+    }
+}
+
 struct Mos6502<'a> {
     a: u8,
     x: u8,
@@ -395,11 +415,12 @@ struct Mos6502<'a> {
     sp: u8,
     flags: Flags,
     cycles_left: u8,
-    ram: &'a mut RAM,
+    is_halted: bool,
+    bus: &'a mut dyn Addressable,
 }
 
 impl<'a> Mos6502<'a> {
-    pub fn new(ram: &'a mut RAM) -> Self {
+    pub fn new(ram: &'a mut dyn Addressable) -> Self {
         Self {
             a: 0x00,
             x: 0x00,
@@ -415,35 +436,34 @@ impl<'a> Mos6502<'a> {
                 c: false,
             },
             cycles_left: 0,
-            ram,
+            is_halted: false,
+            bus: ram,
         }
     }
 
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self) -> Result<(), CpuError> {
         if self.cycles_left != 0 {
             self.cycles_left -= 1;
+            Ok(())
         } else {
-            let opcode = self.fetch_next_byte();
+            let opcode = self.fetch_next_byte()?;
             let (op, addr_mode, cycles) = OPCODES[&opcode];
             self.cycles_left += cycles;
 
             match op {
                 Op::ADC => {
-                    let operand = self.fetch_operand(addr_mode);
+                    let operand = self.fetch_operand(addr_mode)?;
+
                     self.check_negative(operand);
                     self.check_zero(operand);
 
-                    let (result, carry) = if self.flags.c {
-                        operand.overflowing_add(self.a)
-                    } else {
-                        operand.overflowing_add(self.a + 1)
-                    };
+                    let (result, carry) = operand.overflowing_add(self.a + self.flags.c as u8);
 
                     self.flags.c = carry;
                     self.a = result;
                 }
                 Op::AND => {
-                    let operand = self.fetch_operand(addr_mode);
+                    let operand = self.fetch_operand(addr_mode)?;
 
                     self.check_negative(operand);
                     self.check_zero(operand);
@@ -451,7 +471,8 @@ impl<'a> Mos6502<'a> {
                     self.a = self.a & operand;
                 }
                 Op::ASL => {
-                    let (operand, addr) = self.fetch_operand_and_addr(addr_mode);
+                    let (operand, addr) = self.fetch_operand_and_addr(addr_mode)?;
+
                     self.check_negative(operand);
                     self.check_zero(operand);
 
@@ -459,7 +480,7 @@ impl<'a> Mos6502<'a> {
 
                     self.flags.c = carry;
 
-                    self.bus_write(addr, result);
+                    self.bus.write(addr, result);
                 }
                 Op::BCC => { unimplemented!("Op::BCC") }
                 Op::BCS => { unimplemented!("Op::BCS") }
@@ -479,11 +500,12 @@ impl<'a> Mos6502<'a> {
                 Op::CPX => { unimplemented!("Op::CPX") }
                 Op::CPY => { unimplemented!("Op::CPY") }
                 Op::DEC => {
-                    let (operand, addr) = self.fetch_operand_and_addr(addr_mode);
+                    let (operand, addr) = self.fetch_operand_and_addr(addr_mode)?;
+
                     self.check_negative(operand);
                     self.check_zero(operand);
 
-                    self.bus_write(addr, operand - 1);
+                    self.bus.write(addr, operand - 1)?;
                 }
                 Op::DEX => {
                     self.check_negative(self.x);
@@ -496,18 +518,18 @@ impl<'a> Mos6502<'a> {
                     self.y -= 1;
                 }
                 Op::EOR => {
-                    let operand = self.fetch_operand(addr_mode);
+                    let operand = self.fetch_operand(addr_mode)?;
                     self.check_negative(operand);
                     self.check_zero(operand);
 
                     self.a = self.a ^ operand;
                 }
                 Op::INC => {
-                    let (operand, addr) = self.fetch_operand_and_addr(addr_mode);
+                    let (operand, addr) = self.fetch_operand_and_addr(addr_mode)?;
                     self.check_negative(operand);
                     self.check_zero(operand);
 
-                    self.bus_write(addr, operand + 1);
+                    self.bus.write(addr, operand + 1)?;
                 }
                 Op::INX => {
                     self.check_negative(self.x);
@@ -522,7 +544,7 @@ impl<'a> Mos6502<'a> {
                 Op::JMP => { unimplemented!("Op::JMP") }
                 Op::JSR => { unimplemented!("Op::JSR") }
                 Op::LDA => {
-                    let operand = self.fetch_operand(addr_mode);
+                    let operand = self.fetch_operand(addr_mode)?;
 
                     self.check_negative(operand);
                     self.check_zero(operand);
@@ -530,7 +552,7 @@ impl<'a> Mos6502<'a> {
                     self.a = operand;
                 }
                 Op::LDX => {
-                    let operand = self.fetch_operand(addr_mode);
+                    let operand = self.fetch_operand(addr_mode)?;
 
                     self.check_negative(operand);
                     self.check_zero(operand);
@@ -538,7 +560,7 @@ impl<'a> Mos6502<'a> {
                     self.x = operand;
                 }
                 Op::LDY => {
-                    let operand = self.fetch_operand(addr_mode);
+                    let operand = self.fetch_operand(addr_mode)?;
 
                     self.check_negative(operand);
                     self.check_zero(operand);
@@ -546,7 +568,7 @@ impl<'a> Mos6502<'a> {
                     self.y = operand;
                 }
                 Op::LSR => {
-                    let (operand, addr) = self.fetch_operand_and_addr(addr_mode);
+                    let (operand, addr) = self.fetch_operand_and_addr(addr_mode)?;
 
                     let (result, carry) = operand.overflowing_shr(1);
 
@@ -555,40 +577,50 @@ impl<'a> Mos6502<'a> {
 
                     self.check_zero(operand);
 
-                    self.bus_write(addr, result);
+                    self.bus.write(addr, result);
                 }
                 Op::NOP => {}
                 Op::ORA => {
-                    let operand = self.fetch_operand(addr_mode);
+                    let operand = self.fetch_operand(addr_mode)?;
 
                     self.check_negative(operand);
                     self.check_zero(operand);
 
                     self.a = self.a | operand;
                 }
-                Op::PHA => { self.bus_write(self.sp.into(), self.a) }
-                Op::PHP => { self.bus_write(self.sp.into(), self.flags.into()) }
-                Op::PLA => { self.a = self.bus_read(self.sp.into()) }
-                Op::PLP => { unimplemented!("Op::PLP") }
+                Op::PHA => { self.push(self.a)?; }
+                Op::PHP => { self.push(self.flags.into())?; }
+                Op::PLA => { self.a = self.pull()?.into(); }
+                Op::PLP => { self.flags = self.pull()?.into(); }
                 Op::ROL => { unimplemented!("Op::ROL") }
                 Op::ROR => { unimplemented!("Op::ROR") }
-                Op::RTI => { unimplemented!("Op::RTI") }
-                Op::RTS => { unimplemented!("Op::RTS") }
+                Op::RTI => {
+                    self.flags = self.pull()?.into();
+
+                    let lo = self.pull()?;
+                    let hi = self.pull()?;
+                    self.pc = u16::from_le_bytes([lo, hi]);
+                }
+                Op::RTS => {
+                    let lo = self.pull()?;
+                    let hi = self.pull()?;
+                    self.pc = u16::from_le_bytes([lo, hi]).wrapping_add(0x0001);
+                }
                 Op::SBC => { unimplemented!("Op::SBC") }
-                Op::SEC => { self.flags.c = false }
-                Op::SED => { self.flags.d = false }
-                Op::SEI => { self.flags.i = false }
+                Op::SEC => { self.flags.c = false; }
+                Op::SED => { self.flags.d = false; }
+                Op::SEI => { self.flags.i = false; }
                 Op::STA => {
-                    let addr = self.fetch_addr(addr_mode);
-                    self.bus_write(addr, self.a);
+                    let addr = self.fetch_addr(addr_mode)?;
+                    self.bus.write(addr, self.a)?;
                 }
                 Op::STX => {
-                    let addr = self.fetch_addr(addr_mode);
-                    self.bus_write(addr, self.x);
+                    let addr = self.fetch_addr(addr_mode)?;
+                    self.bus.write(addr, self.x)?;
                 }
                 Op::STY => {
-                    let addr = self.fetch_addr(addr_mode);
-                    self.bus_write(addr, self.y);
+                    let addr = self.fetch_addr(addr_mode)?;
+                    self.bus.write(addr, self.y)?;
                 }
                 Op::TAX => {
                     self.check_negative(self.a);
@@ -612,8 +644,9 @@ impl<'a> Mos6502<'a> {
                 }
                 Op::TSX => { self.x = self.sp; }
                 Op::TXS => { self.sp = self.x; }
-                Op::XXX => { unimplemented!(); }
+                Op::XXX => { self.is_halted = true; }
             }
+            Ok(())
         }
     }
 
@@ -640,17 +673,17 @@ impl<'a> Mos6502<'a> {
 //        }
 //    }
 
-    fn fetch_addr(&mut self, addr_mode: AddrMode) -> u16 {
+    fn fetch_addr(&mut self, addr_mode: AddrMode) -> Result<u16, CpuError> {
         match addr_mode {
-            AddrMode::Impl | AddrMode::A | AddrMode::Imm => { unreachable!() }
+            AddrMode::Impl | AddrMode::A | AddrMode::Imm => { Err(CpuError::AddressingNotSupported) }
             AddrMode::Abs => {
-                let low = self.fetch_next_byte();
-                let hi = self.fetch_next_byte();
-                u16::from_le_bytes([low, hi])
+                let low = self.fetch_next_byte()?;
+                let hi = self.fetch_next_byte()?;
+                Ok(u16::from_le_bytes([low, hi]))
             }
             AddrMode::AbsX => {
-                let low = self.fetch_next_byte();
-                let mut hi = self.fetch_next_byte();
+                let low = self.fetch_next_byte()?;
+                let hi = self.fetch_next_byte()?;
 
                 let (addr, page_crossed) = low.overflowing_add(self.x);
 
@@ -661,11 +694,11 @@ impl<'a> Mos6502<'a> {
                     hi
                 };
 
-                u16::from_le_bytes([addr, page])
+                Ok(u16::from_le_bytes([addr, page]))
             }
             AddrMode::AbsY => {
-                let low = self.fetch_next_byte();
-                let hi = self.fetch_next_byte();
+                let low = self.fetch_next_byte()?;
+                let hi = self.fetch_next_byte()?;
 
                 let (addr, page_crossed) = low.overflowing_add(self.y);
 
@@ -676,34 +709,34 @@ impl<'a> Mos6502<'a> {
                     hi
                 };
 
-                u16::from_le_bytes([addr, page])
+                Ok(u16::from_le_bytes([addr, page]))
             }
             AddrMode::Ind => {
-                let low = self.fetch_next_byte();
-                let hi = self.fetch_next_byte();
+                let low = self.fetch_next_byte()?;
+                let hi = self.fetch_next_byte()?;
                 let read_addr = u16::from_le_bytes([low, hi]);
 
-                let low2 = self.bus_read(read_addr);
-                let hi2 = self.bus_read(read_addr + 0x01);
-                u16::from_le_bytes([low2, hi2])
+                let low2 = self.bus.read(read_addr)?;
+                let hi2 = self.bus.read(read_addr + 0x01)?;
+                Ok(u16::from_le_bytes([low2, hi2]))
             }
             AddrMode::IndX => {
-                let low = self.fetch_next_byte();
+                let low = self.fetch_next_byte()?;
 
                 let (addr, _) = low.overflowing_add(self.x);
                 let read_addr = u16::from_le_bytes([addr, 0x00]);
 
-                let low2 = self.bus_read(read_addr);
-                let hi2 = self.bus_read(read_addr + 0x01);
-                u16::from_le_bytes([low2, hi2])
+                let low2 = self.bus.read(read_addr)?;
+                let hi2 = self.bus.read(read_addr + 0x01)?;
+                Ok(u16::from_le_bytes([low2, hi2]))
             }
             AddrMode::YInd => {
-                let low = self.fetch_next_byte();
+                let low = self.fetch_next_byte()?;
 
                 let read_addr = u16::from_le_bytes([low, 0x00]);
 
-                let low2 = self.bus_read(read_addr);
-                let hi2 = self.bus_read(read_addr + 0x01);
+                let low2 = self.bus.read(read_addr)?;
+                let hi2 = self.bus.read(read_addr + 0x01)?;
 
                 let (addr, page_crossed) = low2.overflowing_add(self.y);
 
@@ -714,76 +747,81 @@ impl<'a> Mos6502<'a> {
                     hi2
                 };
 
-                u16::from_le_bytes([addr, page])
+                Ok(u16::from_le_bytes([addr, page]))
             }
             AddrMode::Rel => {
                 unimplemented!();
-                let low = self.fetch_next_byte();
-                let bytes = self.pc.to_le_bytes();
-
-                let (addr, page_crossed) = bytes[0].overflowing_add(low);
-
-                let page = if page_crossed {
-                    self.cycles_left += 1;
-                    bytes[1] + 1
-                } else {
-                    bytes[1]
-                };
-
-                // add 1 or 2 cycles
-                u16::from_le_bytes([addr, page])
             }
             AddrMode::Zpg => {
-                let low = self.fetch_next_byte();
-                u16::from_le_bytes([low, 0x00])
+                let low = self.fetch_next_byte()?;
+                Ok(u16::from_le_bytes([low, 0x00]))
             }
             AddrMode::ZpgX => {
-                let low = self.fetch_next_byte();
+                let low = self.fetch_next_byte()?;
                 let (addr, _) = low.overflowing_add(self.x);
-                u16::from_le_bytes([addr, 0x00])
+                Ok(u16::from_le_bytes([addr, 0x00]))
             }
             AddrMode::ZpgY => {
-                let low = self.fetch_next_byte();
+                let low = self.fetch_next_byte()?;
                 let (addr, _) = low.overflowing_add(self.y);
-                u16::from_le_bytes([addr, 0x00])
+                Ok(u16::from_le_bytes([addr, 0x00]))
             }
         }
     }
 
-    fn fetch_operand(&mut self, addr_mode: AddrMode) -> u8 {
+    fn fetch_operand(&mut self, addr_mode: AddrMode) -> Result<u8, CpuError> {
         match addr_mode {
-            AddrMode::Impl | AddrMode::Rel => { unreachable!() }
-            AddrMode::A => { self.a }
-            AddrMode::Imm => { self.fetch_next_byte() }
+            AddrMode::Impl | AddrMode::Rel => { Err(CpuError::AddressingNotSupported) }
+            AddrMode::A => { Ok(self.a) }
+            AddrMode::Imm => {
+                let byte = self.fetch_next_byte()?;
+                Ok(byte)
+            }
             _ => {
-                let addr = self.fetch_addr(addr_mode);
-                self.bus_read(addr)
+                let addr = self.fetch_addr(addr_mode)?;
+                let byte = self.bus.read(addr)?;
+                Ok(byte)
             }
         }
     }
 
-    fn fetch_operand_and_addr(&mut self, addr_mode: AddrMode) -> (u8, u16) {
+    fn fetch_operand_and_addr(&mut self, addr_mode: AddrMode) -> Result<(u8, u16), CpuError> {
         match addr_mode {
-            AddrMode::Impl | AddrMode::A | AddrMode::Imm | AddrMode::Rel => { unreachable!() }
+            AddrMode::Impl | AddrMode::A | AddrMode::Imm | AddrMode::Rel => { Err(CpuError::AddressingNotSupported) }
             _ => {
-                let addr = self.fetch_addr(addr_mode);
-                (self.bus_read(addr), addr)
+                let addr = self.fetch_addr(addr_mode)?;
+                Ok((self.bus.read(addr)?, addr))
             }
         }
     }
 
-    fn fetch_next_byte(&mut self) -> u8 {
-        let byte = self.bus_read(self.pc);
-        self.pc += 1;
-        byte
+    fn fetch_next_byte(&mut self) -> Result<u8, CpuError> {
+        let byte = self.bus.read(self.pc)?;
+        self.pc = self.pc.wrapping_add(1);
+        Ok(byte)
     }
 
-    fn bus_read(&mut self, addr: u16) -> u8 {
-        self.ram.read(addr)
+    fn handle_interrupt(&mut self, addr: u16) -> Result<(), CpuError> {
+        self.push(self.pc.to_le_bytes()[0]);
+        self.push(self.pc.to_le_bytes()[1]);
+        self.push(self.flags.into())?;
+
+        let lo = self.bus.read(addr)?;
+        let hi = self.bus.read(addr)?;
+        self.pc = u16::from_le_bytes([lo, hi]);
+        Ok(())
     }
 
-    fn bus_write(&mut self, addr: u16, byte: u8) {
-        self.ram.write(addr, byte);
+    fn push(&mut self, byte: u8) -> Result<(), CpuError> {
+        let addr = self.sp.into();
+        self.bus.write(addr, byte)?;
+        Ok(())
+    }
+
+    fn pull(&mut self) -> Result<u8, CpuError> {
+        let addr = self.sp.into();
+        let byte = self.bus.read(addr)?;
+        Ok(byte)
     }
 
     fn check_negative(&mut self, operand: u8) {
@@ -801,30 +839,55 @@ mod test {
 
     use super::*;
 
+    struct VecMemory([u8; VecMemory::SIZE]);
+
+    impl VecMemory {
+        const SIZE: usize = std::u16::MAX as usize + 1;
+
+        fn new() -> Self {
+            Self([0x00; VecMemory::SIZE])
+        }
+
+        fn write_slice(&mut self, addr: u16, bytes: &[u8]) {
+            (&mut self.0[addr as usize..]).write(bytes);
+        }
+    }
+
+    impl Addressable for VecMemory {
+        fn read(&self, addr: u16) -> Result<u8, BusError> {
+            Ok(self.0[addr as usize])
+        }
+
+        fn write(&mut self, addr: u16, byte: u8) -> Result<(), BusError> {
+            self.0[addr as usize] = byte;
+            Ok(())
+        }
+    }
+
     #[test]
     fn simple_load_store() {
-        let mut ram = RAM { ram: [0x00; RAM::SIZE] };
+        let mut ram = VecMemory::new();
 
-        (&mut ram.ram[0x0000..]).write(&[
+        ram.write_slice(0x0000, &[
             /* LDA #$01  */ 0xA9, 0x01,
             /* STA $0200 */ 0x8D, 0x00, 0x02,
             /* LDA $CAFE */ 0xAD, 0xFE, 0xCA,
             /* STA $0201 */ 0x8D, 0x01, 0x02,
             /* LDA #$08  */ 0xA9, 0x08,
             /* STA $0202 */ 0x8D, 0x02, 0x02,
+            /* HLT (custom) */ 0x02, // TODO: replace with BRK?
         ]);
 
-        (&mut ram.ram[0xCAFE..]).write(&[
-            0xEF,
-        ]);
+        ram.write(0xCAFE, 0xEF);
 
         let mut cpu = Mos6502::new(&mut ram);
-        for _ in 0..20 {
-            cpu.tick();
+
+        while !cpu.is_halted {
+            cpu.tick().unwrap();
         };
 
-        assert_eq!(ram.read(0xCAFE), 0xEF);
-        assert_eq!(ram.read(0x0200), 0x01);
-        assert_eq!(ram.read(0x0201), 0xEF);
+        assert_eq!(ram.read(0xCAFE), Ok(0xEF));
+        assert_eq!(ram.read(0x0200), Ok(0x01));
+        assert_eq!(ram.read(0x0201), Ok(0xEF));
     }
 }
