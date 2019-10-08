@@ -890,4 +890,27 @@ mod test {
         assert_eq!(ram.read(0x0200), Ok(0x01));
         assert_eq!(ram.read(0x0201), Ok(0xEF));
     }
+
+    #[test]
+    fn nestest() {
+        let mut ram = VecMemory::new();
+
+        ram.write_slice(0x0000, include_bytes!("test_roms/nestest/nestest.nes"));
+
+        let mut cpu = Mos6502::new(&mut ram);
+
+        cpu.pc = 0xC000;
+
+        while !cpu.is_halted {
+            cpu.tick().unwrap();
+        };
+
+        // http://www.qmtpro.com/~nes/misc/nestest.txt
+        let err_reg_1 = ram.read(0x0003).unwrap();
+        let err_reg_2 = ram.read(0x0002).unwrap();
+
+        if err_reg_1 != 0x00 || err_reg_2 != 0x00 {
+            panic!("Error running NES CPU test. Error registers: 0x0002: 0x{:02x}, 0x0003: 0x{:02x}", err_reg_1, err_reg_2)
+        }
+    }
 }
