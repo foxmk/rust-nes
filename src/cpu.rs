@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
 use lazy_static::lazy_static;
+use bitflags::bitflags;
 
-fn fill_opcodes() -> HashMap<u8, (Op, AddrMode, u8)> {
-    let mut opcodes: HashMap<u8, (Op, AddrMode, u8)> = HashMap::new();
-    opcodes.insert(0x00, (Op::BRK, AddrMode::Imm, 7));
+fn fill_opcodes() -> HashMap<u8, (Op, AddrMode, u32)> {
+    let mut opcodes: HashMap<u8, (Op, AddrMode, u32)> = HashMap::new();
+    opcodes.insert(0x00, (Op::BRK, AddrMode::Impl, 7));
     opcodes.insert(0x01, (Op::ORA, AddrMode::ZpgX, 6));
     opcodes.insert(0x02, (Op::XXX, AddrMode::Impl, 2));
     opcodes.insert(0x03, (Op::XXX, AddrMode::Impl, 8));
@@ -264,20 +265,14 @@ fn fill_opcodes() -> HashMap<u8, (Op, AddrMode, u8)> {
 }
 
 lazy_static! {
-    static ref OPCODES: HashMap<u8, (Op, AddrMode, u8)> = {
+    static ref OPCODES: HashMap<u8, (Op, AddrMode, u32)> = {
         fill_opcodes()
     };
 }
 
-#[derive(Eq, PartialEq, Copy, Clone, Debug)]
-enum BusError {
-    AddressReadOnly,
-    AddressUnavailable,
-}
-
 trait Addressable {
-    fn read(&self, addr: u16) -> Result<u8, BusError>;
-    fn write(&mut self, addr: u16, byte: u8) -> Result<(), BusError>;
+    fn read(&self, addr: u16) -> u8;
+    fn write(&mut self, addr: u16, byte: u8);
 }
 
 #[derive(Eq, PartialEq, Copy, Clone, Debug)]
@@ -358,52 +353,53 @@ enum AddrMode {
     ZpgY,
 }
 
-#[derive(Eq, PartialEq, Copy, Clone, Debug)]
-struct Flags {
-    n: bool,
-    v: bool,
-    d: bool,
-    i: bool,
-    z: bool,
-    c: bool,
+fn disassemble(addr: u16, bus: &dyn Addressable) -> (String, u32) {
+    let next_bytes = [bus.read(addr.wrapping_add(0)),
+        bus.read(addr.wrapping_add(1)),
+        bus.read(addr.wrapping_add(2))];
+
+    let (op, addr_mode, _) = OPCODES[&next_bytes[0]];
+
+    let op_length = match addr_mode {
+        AddrMode::Impl | AddrMode::A => 0,
+        AddrMode::Abs | AddrMode::AbsX | AddrMode::AbsY => 2,
+        AddrMode::Imm => 1,
+        AddrMode::Ind => 2,
+        AddrMode::IndX => 1,
+        AddrMode::YInd => 1,
+        AddrMode::Rel => 1,
+        AddrMode::Zpg | AddrMode::ZpgX | AddrMode::ZpgY => 1,
+    };
+
+    let op_as_str = match addr_mode {
+        AddrMode::Impl => "".to_owned(),
+        AddrMode::A => " A".to_owned(),
+        AddrMode::Abs => format!(" ${:02X}{:02X}", next_bytes[2], next_bytes[1]),
+        AddrMode::AbsX => format!(" ${:02X}{:02X},X", next_bytes[2], next_bytes[1]),
+        AddrMode::AbsY => format!(" ${:02X}{:02X},Y", next_bytes[2], next_bytes[1]),
+        AddrMode::Imm => format!(" #${:02X}", next_bytes[1]),
+        AddrMode::Ind => format!(" (${:02X}{:02X})", next_bytes[2], next_bytes[1]),
+        AddrMode::IndX => format!(" (${:02X},X)", next_bytes[1]),
+        AddrMode::YInd => format!(" (${:02X},Y)", next_bytes[1]),
+        AddrMode::Rel => format!(" ${:02X}", next_bytes[1]),
+        AddrMode::Zpg => format!(" ${:02X}", next_bytes[1]),
+        AddrMode::ZpgX => format!(" ${:02X},X", next_bytes[1]),
+        AddrMode::ZpgY => format!(" ${:02X},Y", next_bytes[1]),
+    };
+
+    (format!("${:04x}: {:?}{}", addr, op, op_as_str), op_length)
 }
 
-impl std::convert::From<Flags> for u8 {
-    fn from(flags: Flags) -> Self {
-        let mut bits: u8 = 0b00000000;
-        if flags.n { bits |= 0b10000000 }
-        if flags.v { bits |= 0b01000000 }
-        if flags.d { bits |= 0b00001000 }
-        if flags.i { bits |= 0b00000100 }
-        if flags.z { bits |= 0b00000010 }
-        if flags.c { bits |= 0b00000001 }
-        bits
-    }
-}
 
-
-impl std::convert::From<u8> for Flags {
-    fn from(bits: u8) -> Self {
-        Flags {
-            n: bits & 0b10000000 == 0b10000000,
-            v: bits & 0b01000000 == 0b01000000,
-            d: bits & 0b00001000 == 0b00001000,
-            i: bits & 0b00000100 == 0b00000100,
-            z: bits & 0b00000010 == 0b00000010,
-            c: bits & 0b00000001 == 0b00000001,
-        }
-    }
-}
-
-#[derive(Eq, PartialEq, Copy, Clone, Debug)]
-enum CpuError {
-    AddressingNotSupported,
-    BusError(BusError),
-}
-
-impl std::convert::From<BusError> for CpuError {
-    fn from(err: BusError) -> Self {
-        CpuError::BusError(err)
+bitflags! {
+    struct Flags: u8 {
+        const N = 0b10000000;
+        const V = 0b01000000;
+        const B = 0b00100000;
+        const D = 0b00001000;
+        const I = 0b00000100;
+        const Z = 0b00000010;
+        const C = 0b00000001;
     }
 }
 
@@ -413,8 +409,10 @@ struct Mos6502<'a> {
     y: u8,
     pc: u16,
     sp: u8,
+    irq: bool,
+    nmi: bool,
     flags: Flags,
-    cycles_left: u8,
+    cycles_left: u32,
     is_halted: bool,
     bus: &'a mut dyn Addressable,
 }
@@ -427,409 +425,514 @@ impl<'a> Mos6502<'a> {
             y: 0x00,
             pc: 0x0000,
             sp: 0x00,
-            flags: Flags {
-                n: false,
-                v: false,
-                d: false,
-                i: false,
-                z: false,
-                c: false,
-            },
+            irq: false,
+            nmi: false,
+            flags: Flags::empty(),
             cycles_left: 0,
             is_halted: false,
             bus: ram,
         }
     }
 
-    pub fn tick(&mut self) -> Result<(), CpuError> {
+    pub fn tick(&mut self) {
         if self.cycles_left != 0 {
             self.cycles_left -= 1;
-            Ok(())
         } else {
-            let opcode = self.fetch_next_byte()?;
-            let (op, addr_mode, cycles) = OPCODES[&opcode];
-            self.cycles_left += cycles;
+            if self.nmi {
+                self.handle_interrupt(0xFFFA);
+            } else if self.irq && !self.flags.contains(Flags::I) {
+                self.handle_interrupt(0xFFFE);
+            } else {
+                println!("{}", disassemble(self.pc, self.bus).0);
 
-            match op {
-                Op::ADC => {
-                    let operand = self.fetch_operand(addr_mode)?;
+                let (op, addr_mode, op_cycles) = OPCODES[&self.fetch_next_byte()];
+                self.cycles_left += op_cycles;
 
-                    self.check_negative(operand);
-                    self.check_zero(operand);
-
-                    let (result, carry) = operand.overflowing_add(self.a + self.flags.c as u8);
-
-                    self.flags.c = carry;
-                    self.a = result;
-                }
-                Op::AND => {
-                    let operand = self.fetch_operand(addr_mode)?;
-
-                    self.check_negative(operand);
-                    self.check_zero(operand);
-
-                    self.a = self.a & operand;
-                }
-                Op::ASL => {
-                    let (operand, addr) = self.fetch_operand_and_addr(addr_mode)?;
-
-                    self.check_negative(operand);
-                    self.check_zero(operand);
-
-                    let (result, carry) = operand.overflowing_shl(1);
-
-                    self.flags.c = carry;
-
-                    self.bus.write(addr, result);
-                }
-                Op::BCC => { unimplemented!("Op::BCC") }
-                Op::BCS => { unimplemented!("Op::BCS") }
-                Op::BEQ => { unimplemented!("Op::BEQ") }
-                Op::BIT => { unimplemented!("Op::BIT") }
-                Op::BMI => { unimplemented!("Op::BMI") }
-                Op::BNE => { unimplemented!("Op::BNE") }
-                Op::BPL => { unimplemented!("Op::BPL") }
-                Op::BRK => { unimplemented!("Op::BRK") }
-                Op::BVC => { unimplemented!("Op::BVC") }
-                Op::BVS => { unimplemented!("Op::BVS") }
-                Op::CLC => { self.flags.c = false; }
-                Op::CLD => { self.flags.d = false; }
-                Op::CLI => { self.flags.i = false; }
-                Op::CLV => { self.flags.v = false; }
-                Op::CMP => { unimplemented!("Op::CMP") }
-                Op::CPX => { unimplemented!("Op::CPX") }
-                Op::CPY => { unimplemented!("Op::CPY") }
-                Op::DEC => {
-                    let (operand, addr) = self.fetch_operand_and_addr(addr_mode)?;
-
-                    self.check_negative(operand);
-                    self.check_zero(operand);
-
-                    self.bus.write(addr, operand - 1)?;
-                }
-                Op::DEX => {
-                    self.check_negative(self.x);
-                    self.check_zero(self.x);
-                    self.x -= 1;
-                }
-                Op::DEY => {
-                    self.check_negative(self.y);
-                    self.check_zero(self.y);
-                    self.y -= 1;
-                }
-                Op::EOR => {
-                    let operand = self.fetch_operand(addr_mode)?;
-                    self.check_negative(operand);
-                    self.check_zero(operand);
-
-                    self.a = self.a ^ operand;
-                }
-                Op::INC => {
-                    let (operand, addr) = self.fetch_operand_and_addr(addr_mode)?;
-                    self.check_negative(operand);
-                    self.check_zero(operand);
-
-                    self.bus.write(addr, operand + 1)?;
-                }
-                Op::INX => {
-                    self.check_negative(self.x);
-                    self.check_zero(self.x);
-                    self.x += 1;
-                }
-                Op::INY => {
-                    self.check_negative(self.y);
-                    self.check_zero(self.y);
-                    self.y += 1;
-                }
-                Op::JMP => { unimplemented!("Op::JMP") }
-                Op::JSR => { unimplemented!("Op::JSR") }
-                Op::LDA => {
-                    let operand = self.fetch_operand(addr_mode)?;
-
-                    self.check_negative(operand);
-                    self.check_zero(operand);
-
-                    self.a = operand;
-                }
-                Op::LDX => {
-                    let operand = self.fetch_operand(addr_mode)?;
-
-                    self.check_negative(operand);
-                    self.check_zero(operand);
-
-                    self.x = operand;
-                }
-                Op::LDY => {
-                    let operand = self.fetch_operand(addr_mode)?;
-
-                    self.check_negative(operand);
-                    self.check_zero(operand);
-
-                    self.y = operand;
-                }
-                Op::LSR => {
-                    let (operand, addr) = self.fetch_operand_and_addr(addr_mode)?;
-
-                    let (result, carry) = operand.overflowing_shr(1);
-
-                    self.flags.n = false;
-                    self.flags.c = carry;
-
-                    self.check_zero(operand);
-
-                    self.bus.write(addr, result);
-                }
-                Op::NOP => {}
-                Op::ORA => {
-                    let operand = self.fetch_operand(addr_mode)?;
-
-                    self.check_negative(operand);
-                    self.check_zero(operand);
-
-                    self.a = self.a | operand;
-                }
-                Op::PHA => { self.push(self.a)?; }
-                Op::PHP => { self.push(self.flags.into())?; }
-                Op::PLA => { self.a = self.pull()?.into(); }
-                Op::PLP => { self.flags = self.pull()?.into(); }
-                Op::ROL => { unimplemented!("Op::ROL") }
-                Op::ROR => { unimplemented!("Op::ROR") }
-                Op::RTI => {
-                    self.flags = self.pull()?.into();
-
-                    let lo = self.pull()?;
-                    let hi = self.pull()?;
-                    self.pc = u16::from_le_bytes([lo, hi]);
-                }
-                Op::RTS => {
-                    let lo = self.pull()?;
-                    let hi = self.pull()?;
-                    self.pc = u16::from_le_bytes([lo, hi]).wrapping_add(0x0001);
-                }
-                Op::SBC => { unimplemented!("Op::SBC") }
-                Op::SEC => { self.flags.c = false; }
-                Op::SED => { self.flags.d = false; }
-                Op::SEI => { self.flags.i = false; }
-                Op::STA => {
-                    let addr = self.fetch_addr(addr_mode)?;
-                    self.bus.write(addr, self.a)?;
-                }
-                Op::STX => {
-                    let addr = self.fetch_addr(addr_mode)?;
-                    self.bus.write(addr, self.x)?;
-                }
-                Op::STY => {
-                    let addr = self.fetch_addr(addr_mode)?;
-                    self.bus.write(addr, self.y)?;
-                }
-                Op::TAX => {
-                    self.check_negative(self.a);
-                    self.check_zero(self.a);
-                    self.x = self.a;
-                }
-                Op::TAY => {
-                    self.check_negative(self.a);
-                    self.check_zero(self.a);
-                    self.y = self.a;
-                }
-                Op::TXA => {
-                    self.check_negative(self.x);
-                    self.check_zero(self.x);
-                    self.a = self.x;
-                }
-                Op::TYA => {
-                    self.check_negative(self.y);
-                    self.check_zero(self.y);
-                    self.a = self.y;
-                }
-                Op::TSX => { self.x = self.sp; }
-                Op::TXS => { self.sp = self.x; }
-                Op::XXX => { self.is_halted = true; }
+                self.execute(op, addr_mode);
             }
-            Ok(())
         }
     }
 
-//    fn log_op(&mut self, op: Op, addr_mode: AddrMode) {
-//        {
-//            let operand_as_str = match addr_mode {
-//                AddrMode::Impl => "".to_owned(),
-//                AddrMode::A => " A".to_owned(),
-//                AddrMode::Abs => format!(" ${:02X}{:02X}", self.arg2, self.arg1),
-//                AddrMode::AbsX => format!(" ${:02X}{:02X},X", self.arg2, self.arg1),
-//                AddrMode::AbsY => format!(" ${:02X}{:02X},Y", self.arg2, self.arg1),
-//                AddrMode::Imm => format!(" #${:02X}", self.arg1),
-//                AddrMode::Ind => format!(" (${:02X}{:02X})", self.arg2, self.arg1),
-//                AddrMode::IndX => format!(" (${:02X},X)", self.arg1),
-//                AddrMode::YInd => format!(" (${:02X},Y)", self.arg1),
-//                AddrMode::Rel => format!(" ${:02X}", self.arg1),
-//                AddrMode::Zpg => format!(" ${:02X}", self.arg1),
-//                AddrMode::ZpgX => format!(" ${:02X},X", self.arg1),
-//                AddrMode::ZpgY => format!(" ${:02X},Y", self.arg1),
-//            };
-//
-//            println!("{:?}{}", op, operand_as_str);
-//            println!("Eff addr: ${:04X}", self.eff_addr);
-//        }
-//    }
+    fn execute(&mut self, operation: Op, addr_mode: AddrMode) {
+        let (operand, dest_addr) = self.fetch_operand(addr_mode);
 
-    fn fetch_addr(&mut self, addr_mode: AddrMode) -> Result<u16, CpuError> {
+        match operation {
+            Op::ADC => {
+                self.check_negative(operand);
+                self.check_zero(operand);
+
+                let (result, carry) = operand.overflowing_add(self.a + (self.flags.bits & Flags::C.bits) as u8);
+
+                self.flags.set(Flags::C, carry);
+                self.a = result;
+            }
+            Op::AND => {
+                self.check_negative(operand);
+                self.check_zero(operand);
+
+                self.a = self.a & operand;
+            }
+            Op::ASL => {
+                self.check_negative(operand);
+                self.check_zero(operand);
+
+                let (result, carry) = operand.overflowing_shl(1);
+
+                self.flags.set(Flags::C, carry);
+
+                self.bus.write(dest_addr, result);
+            }
+            Op::BCC => {
+                if !self.flags.contains(Flags::C) {
+                    self.jump(dest_addr);
+                }
+            }
+            Op::BCS => {
+                if self.flags.contains(Flags::C) {
+                    self.jump(dest_addr);
+                }
+            }
+            Op::BEQ => {
+                if self.flags.contains(Flags::Z) {
+                    self.jump(dest_addr);
+                }
+            }
+            Op::BIT => {
+                let temp = self.a & operand;
+
+                self.flags.set(Flags::Z, temp & 0x00FF == 0x00);
+                self.flags.set(Flags::N, operand & (1 << 7) != 0x00);
+                self.flags.set(Flags::N, operand & (1 << 6) != 0x00);
+            }
+            Op::BMI => {
+                if self.flags.contains(Flags::N) {
+                    self.jump(dest_addr);
+                }
+            }
+            Op::BNE => {
+                if !self.flags.contains(Flags::Z) {
+                    self.jump(dest_addr);
+                }
+            }
+            Op::BPL => {
+                if !self.flags.contains(Flags::N) {
+                    self.jump(dest_addr);
+                }
+            }
+            Op::BRK => {
+                self.pc += 1;
+
+                self.flags.set(Flags::I, true);
+                self.push(self.pc.to_le_bytes()[1]);
+                self.push(self.pc.to_le_bytes()[0]);
+
+                self.flags.set(Flags::B, true);
+                self.push(self.flags.bits);
+                self.flags.set(Flags::B, false);
+
+                self.pc = u16::from_le_bytes([self.bus.read(0xFFFE), self.bus.read(0xFFFF)]);
+            }
+            Op::BVC => {
+                if !self.flags.contains(Flags::V) {
+                    self.jump(dest_addr);
+                }
+            }
+            Op::BVS => {
+                if self.flags.contains(Flags::V) {
+                    self.jump(dest_addr);
+                }
+            }
+            Op::CLC => { self.flags.set(Flags::C, false); }
+            Op::CLD => { self.flags.set(Flags::D, false); }
+            Op::CLI => { self.flags.set(Flags::I, false); }
+            Op::CLV => { self.flags.set(Flags::N, false); }
+            Op::CMP => {
+                let temp = self.a - operand;
+
+                self.flags.set(Flags::C, self.x >= operand);
+                self.flags.set(Flags::Z, temp == 0x00);
+                self.flags.set(Flags::N, temp & 0x0080 != 0x0000);
+
+                self.cycles_left += 1;
+            }
+            Op::CPX => {
+                let temp = self.a - operand;
+
+                self.flags.set(Flags::C, self.x >= operand);
+                self.flags.set(Flags::Z, temp == 0x00);
+                self.flags.set(Flags::N, temp & 0x0080 != 0x00);
+
+                self.cycles_left += 1;
+            }
+            Op::CPY => {
+                let temp = self.y - operand;
+
+                self.flags.set(Flags::C, self.y >= operand);
+                self.flags.set(Flags::Z, temp == 0x00);
+                self.flags.set(Flags::N, temp & 0x0080 != 0x00);
+
+                self.cycles_left += 1;
+            }
+            Op::DEC => {
+                self.check_negative(operand);
+                self.check_zero(operand);
+
+                self.bus.write(dest_addr, operand - 1);
+            }
+            Op::DEX => {
+                self.check_negative(self.x);
+                self.check_zero(self.x);
+                self.x -= 1;
+            }
+            Op::DEY => {
+                self.check_negative(self.y);
+                self.check_zero(self.y);
+                self.y -= 1;
+            }
+            Op::EOR => {
+                self.check_negative(operand);
+                self.check_zero(operand);
+
+                self.a = self.a ^ operand;
+            }
+            Op::INC => {
+                self.check_negative(operand);
+                self.check_zero(operand);
+
+                self.bus.write(dest_addr, operand + 1);
+            }
+            Op::INX => {
+                self.check_negative(self.x);
+                self.check_zero(self.x);
+                self.x += 1;
+            }
+            Op::INY => {
+                self.check_negative(self.y);
+                self.check_zero(self.y);
+                self.y += 1;
+            }
+            Op::JMP => {
+                self.jump(dest_addr);
+            }
+            Op::JSR => {
+                self.pc -= 1;
+                self.push(self.pc.to_le_bytes()[1]);
+                self.push(self.pc.to_le_bytes()[0]);
+                self.pc = dest_addr;
+            }
+            Op::LDA => {
+                self.check_negative(operand);
+                self.check_zero(operand);
+
+                self.a = operand;
+            }
+            Op::LDX => {
+                self.check_negative(operand);
+                self.check_zero(operand);
+
+                self.x = operand;
+            }
+            Op::LDY => {
+                self.check_negative(operand);
+                self.check_zero(operand);
+
+                self.y = operand;
+            }
+            Op::LSR => {
+                let (result, carry) = operand.overflowing_shr(1);
+
+                self.flags.set(Flags::N, false);
+                self.flags.set(Flags::C, carry);
+
+                self.check_zero(operand);
+
+                self.bus.write(dest_addr, result);
+            }
+            Op::NOP => {}
+            Op::ORA => {
+                self.check_negative(operand);
+                self.check_zero(operand);
+
+                self.a = self.a | operand;
+            }
+            Op::PHA => { self.push(self.a); }
+            Op::PHP => { self.push(self.flags.bits); }
+            Op::PLA => { self.a = self.pull().into(); }
+            Op::PLP => { self.flags.bits = self.pull(); }
+            Op::ROL => {
+                let temp = ((operand as u16) << 1) | (self.flags.bits & Flags::C.bits) as u16;
+
+                self.flags.set(Flags::C, temp & 0xFF00 != 0x0000);
+                self.flags.set(Flags::Z, temp & 0x00FF == 0x0000);
+//                    self.flags.set(Flags::N, ( (temp ^ self.a)) as u16 & (temp ^ value) as u16 & 0x0080) != 0x0000);
+                self.flags.set(Flags::N, temp & 0x0080 != 0x0000);
+
+                match addr_mode {
+                    AddrMode::Impl => self.a = (temp & 0x00FF) as u8,
+                    _ => self.bus.write(dest_addr, (temp & 0x00FF) as u8)
+                }
+            }
+            Op::ROR => {
+                let temp = ((operand as u16) << 1) | (self.flags.bits & Flags::C.bits) as u16;
+
+                let temp = ((self.flags.bits & Flags::C.bits) as u8) << 7 | (operand >> 1);
+
+                self.flags.set(Flags::C, temp as u16 & 0xFF00 != 0x0000);
+                self.flags.set(Flags::Z, temp as u16 & 0x00FF == 0x0000);
+//                    self.flags.set(Flags::N, ( (temp ^ self.a)) as u16 & (temp ^ value) as u16 & 0x0080) != 0x0000);
+                self.flags.set(Flags::N, temp & 0x0080 != 0x0000);
+
+                match addr_mode {
+                    AddrMode::Impl => self.a = temp & 0x00FF,
+                    _ => self.bus.write(dest_addr, temp & 0x00FF)
+                }
+            }
+            Op::RTI => {
+                self.flags.bits = self.pull();
+
+                let lo = self.pull();
+                let hi = self.pull();
+                self.pc = u16::from_le_bytes([lo, hi]);
+            }
+            Op::RTS => {
+                let lo = self.pull();
+                let hi = self.pull();
+                self.pc = u16::from_le_bytes([lo, hi]).wrapping_add(0x0001);
+            }
+            Op::SBC => {
+                let value = operand ^ 0x00FF;
+
+                // Notice this is exactly the same as addition from here!
+                let temp = self.a + value + (self.flags.bits & Flags::C.bits) as u8;
+                self.flags.set(Flags::C, temp as u16 & 0xFF00 != 0x0000);
+                self.flags.set(Flags::Z, temp as u16 & 0x00FF == 0x0000);
+//                    self.flags.set(Flags::N, ( (temp ^ self.a)) as u16 & (temp ^ value) as u16 & 0x0080) != 0x0000);
+                self.flags.set(Flags::N, temp & 0x0080 != 0x0000);
+                self.a = temp & 0x00FF;
+            }
+            Op::SEC => { self.flags.set(Flags::C, false); }
+            Op::SED => { self.flags.set(Flags::D, false); }
+            Op::SEI => { self.flags.set(Flags::I, false); }
+            Op::STA => { self.bus.write(dest_addr, self.a); }
+            Op::STX => { self.bus.write(dest_addr, self.x); }
+            Op::STY => { self.bus.write(dest_addr, self.y); }
+            Op::TAX => {
+                self.check_negative(self.a);
+                self.check_zero(self.a);
+                self.x = self.a;
+            }
+            Op::TAY => {
+                self.check_negative(self.a);
+                self.check_zero(self.a);
+                self.y = self.a;
+            }
+            Op::TXA => {
+                self.check_negative(self.x);
+                self.check_zero(self.x);
+                self.a = self.x;
+            }
+            Op::TYA => {
+                self.check_negative(self.y);
+                self.check_zero(self.y);
+                self.a = self.y;
+            }
+            Op::TSX => { self.x = self.sp; }
+            Op::TXS => { self.sp = self.x; }
+            Op::XXX => { self.is_halted = true; }
+        }
+    }
+
+    fn fetch_operand(&mut self, addr_mode: AddrMode) -> (u8, u16) {
         match addr_mode {
-            AddrMode::Impl | AddrMode::A | AddrMode::Imm => { Err(CpuError::AddressingNotSupported) }
+            AddrMode::Impl => {
+                (0xEE, 0xDEAD)
+            }
+            AddrMode::A => {
+                let byte = self.a;
+                (byte, 0xDEAD)
+            }
+            AddrMode::Imm => {
+                let byte = self.fetch_next_byte();
+                (byte, 0xDEAD)
+            }
             AddrMode::Abs => {
-                let low = self.fetch_next_byte()?;
-                let hi = self.fetch_next_byte()?;
-                Ok(u16::from_le_bytes([low, hi]))
+                let hi = self.fetch_next_byte();
+                let low = self.fetch_next_byte();
+
+                let addr = u16::from_le_bytes([low, hi]);
+                let byte = self.bus.read(addr);
+
+                (byte, addr)
             }
             AddrMode::AbsX => {
-                let low = self.fetch_next_byte()?;
-                let hi = self.fetch_next_byte()?;
+                let hi = self.fetch_next_byte();
+                let low = self.fetch_next_byte();
 
                 let (addr, page_crossed) = low.overflowing_add(self.x);
 
                 let page = if page_crossed {
-                    self.cycles_left += 1;
                     hi + 1
                 } else {
                     hi
                 };
 
-                Ok(u16::from_le_bytes([addr, page]))
+                if page_crossed { self.cycles_left += 1 }
+
+                let addr = u16::from_le_bytes([addr, page]);
+                let byte = self.bus.read(addr);
+
+                (byte, addr)
             }
             AddrMode::AbsY => {
-                let low = self.fetch_next_byte()?;
-                let hi = self.fetch_next_byte()?;
+                let hi = self.fetch_next_byte();
+                let low = self.fetch_next_byte();
 
                 let (addr, page_crossed) = low.overflowing_add(self.y);
 
                 let page = if page_crossed {
-                    self.cycles_left += 1;
                     hi + 1
                 } else {
                     hi
                 };
 
-                Ok(u16::from_le_bytes([addr, page]))
+                if page_crossed { self.cycles_left += 1 }
+
+                let addr = u16::from_le_bytes([addr, page]);
+                let byte = self.bus.read(addr);
+
+                (byte, addr)
             }
             AddrMode::Ind => {
-                let low = self.fetch_next_byte()?;
-                let hi = self.fetch_next_byte()?;
-                let read_addr = u16::from_le_bytes([low, hi]);
+                let hi = self.fetch_next_byte();
+                let low = self.fetch_next_byte();
 
-                let low2 = self.bus.read(read_addr)?;
-                let hi2 = self.bus.read(read_addr + 0x01)?;
-                Ok(u16::from_le_bytes([low2, hi2]))
+                let addr = u16::from_le_bytes([low, hi]);
+
+                let low = self.bus.read(addr);
+                let hi = self.bus.read(addr + 0x01);
+
+                let addr = u16::from_le_bytes([low, hi]);
+                let byte = self.bus.read(addr);
+                (byte, addr)
             }
             AddrMode::IndX => {
-                let low = self.fetch_next_byte()?;
+                let low = self.fetch_next_byte();
 
                 let (addr, _) = low.overflowing_add(self.x);
-                let read_addr = u16::from_le_bytes([addr, 0x00]);
 
-                let low2 = self.bus.read(read_addr)?;
-                let hi2 = self.bus.read(read_addr + 0x01)?;
-                Ok(u16::from_le_bytes([low2, hi2]))
+                let addr = u16::from_le_bytes([addr, 0x00]);
+
+                let low = self.bus.read(addr);
+                let hi = self.bus.read(addr + 0x01);
+
+                let addr = u16::from_le_bytes([low, hi]);
+                let byte = self.bus.read(addr);
+
+                (byte, addr)
             }
             AddrMode::YInd => {
-                let low = self.fetch_next_byte()?;
+                let low = self.fetch_next_byte();
 
-                let read_addr = u16::from_le_bytes([low, 0x00]);
+                let addr = u16::from_le_bytes([low, 0x00]);
 
-                let low2 = self.bus.read(read_addr)?;
-                let hi2 = self.bus.read(read_addr + 0x01)?;
+                let low = self.bus.read(addr);
+                let hi = self.bus.read(addr + 0x01);
 
-                let (addr, page_crossed) = low2.overflowing_add(self.y);
+                let (addr, page_crossed) = low.overflowing_add(self.y);
 
                 let page = if page_crossed {
-                    self.cycles_left += 1;
-                    hi2 + 1
+                    hi + 1
                 } else {
-                    hi2
+                    hi
                 };
 
-                Ok(u16::from_le_bytes([addr, page]))
+                let addr = u16::from_le_bytes([addr, page]);
+                let byte = self.bus.read(addr);
+
+                if page_crossed { self.cycles_left += 1 }
+
+                (byte, addr)
             }
             AddrMode::Rel => {
                 unimplemented!();
             }
             AddrMode::Zpg => {
-                let low = self.fetch_next_byte()?;
-                Ok(u16::from_le_bytes([low, 0x00]))
+                let low = self.fetch_next_byte();
+
+                let addr = u16::from_le_bytes([low, 0x00]);
+                let byte = self.bus.read(addr);
+
+                (byte, addr)
             }
             AddrMode::ZpgX => {
-                let low = self.fetch_next_byte()?;
+                let low = self.fetch_next_byte();
+
                 let (addr, _) = low.overflowing_add(self.x);
-                Ok(u16::from_le_bytes([addr, 0x00]))
+
+                let addr = u16::from_le_bytes([addr, 0x00]);
+                let byte = self.bus.read(addr);
+
+                (byte, addr)
             }
             AddrMode::ZpgY => {
-                let low = self.fetch_next_byte()?;
+                let low = self.fetch_next_byte();
+
                 let (addr, _) = low.overflowing_add(self.y);
-                Ok(u16::from_le_bytes([addr, 0x00]))
+
+                let addr = u16::from_le_bytes([addr, 0x00]);
+                let byte = self.bus.read(addr);
+
+                (byte, addr)
             }
         }
     }
 
-    fn fetch_operand(&mut self, addr_mode: AddrMode) -> Result<u8, CpuError> {
-        match addr_mode {
-            AddrMode::Impl | AddrMode::Rel => { Err(CpuError::AddressingNotSupported) }
-            AddrMode::A => { Ok(self.a) }
-            AddrMode::Imm => {
-                let byte = self.fetch_next_byte()?;
-                Ok(byte)
-            }
-            _ => {
-                let addr = self.fetch_addr(addr_mode)?;
-                let byte = self.bus.read(addr)?;
-                Ok(byte)
-            }
+    fn jump(&mut self, jump_addr: u16) {
+        self.cycles_left += 1;
+
+        if jump_addr & 0xFF00 != self.pc & 0xFF00 {
+            self.cycles_left += 1;
         }
+
+        self.pc = jump_addr;
     }
 
-    fn fetch_operand_and_addr(&mut self, addr_mode: AddrMode) -> Result<(u8, u16), CpuError> {
-        match addr_mode {
-            AddrMode::Impl | AddrMode::A | AddrMode::Imm | AddrMode::Rel => { Err(CpuError::AddressingNotSupported) }
-            _ => {
-                let addr = self.fetch_addr(addr_mode)?;
-                Ok((self.bus.read(addr)?, addr))
-            }
-        }
-    }
-
-    fn fetch_next_byte(&mut self) -> Result<u8, CpuError> {
-        let byte = self.bus.read(self.pc)?;
+    fn fetch_next_byte(&mut self) -> u8 {
+        let byte = self.bus.read(self.pc);
         self.pc = self.pc.wrapping_add(1);
-        Ok(byte)
+        byte
     }
 
-    fn handle_interrupt(&mut self, addr: u16) -> Result<(), CpuError> {
+    fn handle_interrupt(&mut self, addr: u16) {
         self.push(self.pc.to_le_bytes()[0]);
         self.push(self.pc.to_le_bytes()[1]);
-        self.push(self.flags.into())?;
+        self.push(self.flags.bits);
 
-        let lo = self.bus.read(addr)?;
-        let hi = self.bus.read(addr)?;
+        let lo = self.bus.read(addr);
+        let hi = self.bus.read(addr);
         self.pc = u16::from_le_bytes([lo, hi]);
-        Ok(())
+        self.cycles_left += 7;
     }
 
-    fn push(&mut self, byte: u8) -> Result<(), CpuError> {
-        let addr = self.sp.into();
-        self.bus.write(addr, byte)?;
-        Ok(())
+    fn push(&mut self, byte: u8) {
+        let addr = 0x0100 + self.sp as u16;
+        self.sp.wrapping_sub(1);
+        self.bus.write(addr, byte);
     }
 
-    fn pull(&mut self) -> Result<u8, CpuError> {
-        let addr = self.sp.into();
-        let byte = self.bus.read(addr)?;
-        Ok(byte)
+    fn pull(&mut self) -> u8 {
+        self.sp.wrapping_add(1);
+        let addr = 0x0100 + self.sp as u16;
+        let byte = self.bus.read(addr);
+        byte
     }
 
-    fn check_negative(&mut self, operand: u8) {
-        self.flags.n = operand & 0b10000000 == 0b10000000
+    fn check_negative(&mut self, op: u8) {
+        self.flags.set(Flags::N, op & 0b10000000 == 0b10000000)
     }
 
-    fn check_zero(&mut self, operand: u8) {
-        self.flags.z = operand == 0x00
+    fn check_zero(&mut self, op: u8) {
+        self.flags.set(Flags::Z, op == 0x00)
     }
 }
 
@@ -854,13 +957,12 @@ mod test {
     }
 
     impl Addressable for VecMemory {
-        fn read(&self, addr: u16) -> Result<u8, BusError> {
-            Ok(self.0[addr as usize])
+        fn read(&self, addr: u16) -> u8 {
+            self.0[addr as usize]
         }
 
-        fn write(&mut self, addr: u16, byte: u8) -> Result<(), BusError> {
+        fn write(&mut self, addr: u16, byte: u8) {
             self.0[addr as usize] = byte;
-            Ok(())
         }
     }
 
@@ -875,7 +977,7 @@ mod test {
             /* STA $0201 */ 0x8D, 0x01, 0x02,
             /* LDA #$08  */ 0xA9, 0x08,
             /* STA $0202 */ 0x8D, 0x02, 0x02,
-            /* HLT (custom) */ 0x02, // TODO: replace with BRK?
+            /* BRK       */ 0x00,
         ]);
 
         ram.write(0xCAFE, 0xEF);
@@ -883,12 +985,12 @@ mod test {
         let mut cpu = Mos6502::new(&mut ram);
 
         while !cpu.is_halted {
-            cpu.tick().unwrap();
+            cpu.tick();
         };
 
-        assert_eq!(ram.read(0xCAFE), Ok(0xEF));
-        assert_eq!(ram.read(0x0200), Ok(0x01));
-        assert_eq!(ram.read(0x0201), Ok(0xEF));
+        assert_eq!(ram.read(0xCAFE), 0xEF);
+        assert_eq!(ram.read(0x0200), 0x01);
+        assert_eq!(ram.read(0x0201), 0xEF);
     }
 
     #[test]
@@ -901,13 +1003,13 @@ mod test {
 
         cpu.pc = 0xC000;
 
-        while !cpu.is_halted {
-            cpu.tick().unwrap();
+        for _ in 0..100 {
+            cpu.tick();
         };
 
         // http://www.qmtpro.com/~nes/misc/nestest.txt
-        let err_reg_1 = ram.read(0x0003).unwrap();
-        let err_reg_2 = ram.read(0x0002).unwrap();
+        let err_reg_1 = ram.read(0x0003);
+        let err_reg_2 = ram.read(0x0002);
 
         if err_reg_1 != 0x00 || err_reg_2 != 0x00 {
             panic!("Error running NES CPU test. Error registers: 0x0002: 0x{:02x}, 0x0003: 0x{:02x}", err_reg_1, err_reg_2)
