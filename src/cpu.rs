@@ -467,10 +467,10 @@ impl<'a> Mos6502<'a> {
                 self.a = result;
             }
             Op::AND => {
-                self.check_negative(operand);
-                self.check_zero(operand);
-
                 self.a = self.a & operand;
+
+                self.check_negative(self.a);
+                self.check_zero(self.a);
             }
             Op::ASL => {
                 self.check_negative(operand);
@@ -621,16 +621,14 @@ impl<'a> Mos6502<'a> {
                 self.pc = dest_addr;
             }
             Op::LDA => {
-                self.check_negative(operand);
-                self.check_zero(operand);
-
                 self.a = operand;
+                self.check_negative(self.a);
+                self.check_zero(self.a);
             }
             Op::LDX => {
-                self.check_negative(operand);
-                self.check_zero(operand);
-
                 self.x = operand;
+                self.check_negative(self.x);
+                self.check_zero(self.x);
             }
             Op::LDY => {
                 self.check_negative(operand);
@@ -756,8 +754,8 @@ impl<'a> Mos6502<'a> {
                 (byte, 0xDEAD)
             }
             AddrMode::Abs => {
-                let hi = self.fetch_next_byte();
                 let low = self.fetch_next_byte();
+                let hi = self.fetch_next_byte();
 
                 let addr = u16::from_le_bytes([low, hi]);
                 let byte = self.bus.read(addr);
@@ -765,8 +763,8 @@ impl<'a> Mos6502<'a> {
                 (byte, addr)
             }
             AddrMode::AbsX => {
-                let hi = self.fetch_next_byte();
                 let low = self.fetch_next_byte();
+                let hi = self.fetch_next_byte();
 
                 let (addr, page_crossed) = low.overflowing_add(self.x);
 
@@ -784,8 +782,8 @@ impl<'a> Mos6502<'a> {
                 (byte, addr)
             }
             AddrMode::AbsY => {
-                let hi = self.fetch_next_byte();
                 let low = self.fetch_next_byte();
+                let hi = self.fetch_next_byte();
 
                 let (addr, page_crossed) = low.overflowing_add(self.y);
 
@@ -803,8 +801,8 @@ impl<'a> Mos6502<'a> {
                 (byte, addr)
             }
             AddrMode::Ind => {
-                let hi = self.fetch_next_byte();
                 let low = self.fetch_next_byte();
+                let hi = self.fetch_next_byte();
 
                 let addr = u16::from_le_bytes([low, hi]);
 
@@ -991,28 +989,5 @@ mod test {
         assert_eq!(ram.read(0xCAFE), 0xEF);
         assert_eq!(ram.read(0x0200), 0x01);
         assert_eq!(ram.read(0x0201), 0xEF);
-    }
-
-    #[test]
-    fn nestest() {
-        let mut ram = VecMemory::new();
-
-        ram.write_slice(0x0000, include_bytes!("test_roms/nestest/nestest.nes"));
-
-        let mut cpu = Mos6502::new(&mut ram);
-
-        cpu.pc = 0xC000;
-
-        for _ in 0..100 {
-            cpu.tick();
-        };
-
-        // http://www.qmtpro.com/~nes/misc/nestest.txt
-        let err_reg_1 = ram.read(0x0003);
-        let err_reg_2 = ram.read(0x0002);
-
-        if err_reg_1 != 0x00 || err_reg_2 != 0x00 {
-            panic!("Error running NES CPU test. Error registers: 0x0002: 0x{:02x}, 0x0003: 0x{:02x}", err_reg_1, err_reg_2)
-        }
     }
 }
